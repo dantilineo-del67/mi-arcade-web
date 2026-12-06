@@ -1,6 +1,7 @@
 name = "mi-arcade"
 main = "worker/index.ts"
 compatibility_date = "2026-01-01"
+keep_vars = true
 
 # Frontend compilado de Vite/React servido desde Cloudflare Workers Static Assets
 # (Plan gratuito sin tarjeta bancaria: archivos estáticos ilimitados + 100.000 req/día al Worker)
@@ -13,12 +14,13 @@ run_worker_first = [
   "/play/sb/*",
 ]
 
-# Variables públicas del Worker (NO pongas aquí claves secretas ni service_role).
-# Añade tu Project URL de Supabase aquí antes de desplegar, o en el panel de Cloudflare:
-# Workers & Pages -> mi-arcade -> Settings -> Variables and Secrets -> SUPABASE_URL
-[vars]
-SUPABASE_URL = ""
-ALLOWED_ORIGINS = ""
+# Las variables en tiempo de ejecución del Worker (SUPABASE_URL y, opcionalmente, ALLOWED_ORIGINS)
+# se configuran en el panel de Cloudflare y se conservan entre despliegues gracias a keep_vars = true:
+#   Workers & Pages -> mi-arcade -> Settings -> Variables and Secrets
+#
+# Las variables de compilación de Vite (VITE_SUPABASE_URL y VITE_SUPABASE_PUBLISHABLE_KEY)
+# se configuran aparte para el paso de build (npm run build):
+#   Workers & Pages -> mi-arcade -> Settings -> Build -> Build variables and secrets
 
 # === Configuración antigua de Cloudflare R2 desactivada ===
 # Se mantiene comentada por referencia y para NO requerir activar R2 ni datos bancarios.
