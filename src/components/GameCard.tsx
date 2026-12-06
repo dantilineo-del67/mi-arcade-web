@@ -104,7 +104,7 @@ export function GameCard({
                 : 'h-10 w-10 inline-flex items-center justify-center rounded-lg bg-white/[0.03] text-slate-500 opacity-40 shrink-0 cursor-not-allowed'
             }
             aria-label={`Editar ${game.title}`}
-            title={canManage ? 'Editar información y portada' : 'Edición desactivada para visitantes'}
+            title={canManage ? 'Editar información, portada o archivos' : 'Solo disponible para el administrador'}
           >
             <Pencil className="w-4 h-4" aria-hidden="true" />
           </button>
@@ -122,7 +122,7 @@ export function GameCard({
                 : 'h-10 w-10 inline-flex items-center justify-center rounded-lg bg-white/[0.03] text-slate-500 opacity-40 shrink-0 cursor-not-allowed'
             }
             aria-label={`Eliminar ${game.title}`}
-            title={canManage ? 'Eliminar juego' : 'Eliminación desactivada para visitantes'}
+            title={canManage ? 'Eliminar juego y archivos' : 'Solo disponible para el administrador'}
           >
             <Trash2 className="w-4 h-4" aria-hidden="true" />
           </button>

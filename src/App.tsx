@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CloudUpload,
   Gamepad2,
+  Lock,
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   Upload,
   X,
 } from 'lucide-react';
@@ -16,18 +18,22 @@ import {
   type BucketStorageUsage,
   type CloudGameRecord,
 } from './lib/cloudLibrary';
-import { isSupabaseConfigured } from './lib/supabase';
+import {
+  getSupabaseClient,
+  isSupabaseConfigured,
+  verifySessionIsAdmin,
+} from './lib/supabase';
 import { getAllGames as getLocalIndexedDbGames, type GameRecord } from './lib/db';
 import { parseDroppedDataTransfer, type ParsedGameImport } from './lib/importer';
 import { GameCard } from './components/GameCard';
 import { AddGameModal } from './components/AddGameModal';
+import { AdminLoginModal } from './components/AdminLoginModal';
 import { EditGameModal } from './components/EditGameModal';
 import { DeleteConfirmModal } from './components/DeleteConfirmModal';
 import { GamePlayer } from './components/GamePlayer';
 import { MigrationModal } from './components/MigrationModal';
 import { StorageUsageCard } from './components/StorageUsageCard';
 
-const VISITOR_CAN_MANAGE = false;
 const STORAGE_POLL_INTERVAL_MS = 60_000;
 
 export default function App() {
@@ -49,9 +55,32 @@ export default function App() {
   const [deletingGame, setDeletingGame] = useState<CloudGameRecord | null>(null);
   const [isWindowDragging, setIsWindowDragging] = useState(false);
 
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [sessionEmail, setSessionEmail] = useState<string | null>(null);
+  const [isAdminModalOpen, setIsAdminModalOpen] = useState(false);
+
   const [storageUsage, setStorageUsage] = useState<BucketStorageUsage | null>(null);
   const [isStorageLoading, setIsStorageLoading] = useState(supabaseReady);
   const [storageError, setStorageError] = useState<string | null>(null);
+
+  const syncAdminSession = useCallback(async () => {
+    if (!supabaseReady) {
+      setIsAdmin(false);
+      setSessionEmail(null);
+      return;
+    }
+    try {
+      const supabase = getSupabaseClient();
+      const { data } = await supabase.auth.getSession();
+      const session = data.session;
+      setSessionEmail(session?.user?.email ?? null);
+      const allowed = await verifySessionIsAdmin(session);
+      setIsAdmin(allowed);
+    } catch {
+      setIsAdmin(false);
+      setSessionEmail(null);
+    }
+  }, [supabaseReady]);
 
   const loadStorageUsage = useCallback(
     async (options?: { silent?: boolean }) => {
@@ -138,25 +167,53 @@ export default function App() {
 
   useEffect(() => {
     if (!supabaseReady) return;
+    void syncAdminSession();
+    const supabase = getSupabaseClient();
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      setSessionEmail(session?.user?.email ?? null);
+      void verifySessionIsAdmin(session)
+        .then((allowed) => setIsAdmin(allowed))
+        .catch(() => setIsAdmin(false));
+    });
+
+    return () => {
+      subscription.unsubscribe();
+    };
+  }, [supabaseReady, syncAdminSession]);
+
+  useEffect(() => {
+    if (!supabaseReady) return;
     let dragCounter = 0;
+
+    const hasModalOpen = () =>
+      Boolean(
+        activeGame ||
+          isAddOpen ||
+          isMigrationOpen ||
+          editingGame ||
+          deletingGame ||
+          isAdminModalOpen
+      );
 
     const hasFiles = (e: DragEvent) =>
       Array.from(e.dataTransfer?.types ?? []).includes('Files');
 
     const handleDragEnter = (e: DragEvent) => {
-      if (activeGame || isAddOpen || isMigrationOpen || !hasFiles(e)) return;
+      if (hasModalOpen() || !hasFiles(e)) return;
       e.preventDefault();
       dragCounter++;
       setIsWindowDragging(true);
     };
 
     const handleDragOver = (e: DragEvent) => {
-      if (activeGame || isAddOpen || isMigrationOpen || !hasFiles(e)) return;
+      if (hasModalOpen() || !hasFiles(e)) return;
       e.preventDefault();
     };
 
     const handleDragLeave = (e: DragEvent) => {
-      if (activeGame || isAddOpen || isMigrationOpen || !hasFiles(e)) return;
+      if (hasModalOpen() || !hasFiles(e)) return;
       e.preventDefault();
       dragCounter = Math.max(0, dragCounter - 1);
       if (dragCounter === 0) {
@@ -165,7 +222,7 @@ export default function App() {
     };
 
     const handleDrop = (e: DragEvent) => {
-      if (activeGame || isAddOpen || isMigrationOpen) return;
+      if (hasModalOpen()) return;
       if (!hasFiles(e) || !e.dataTransfer) return;
       e.preventDefault();
       dragCounter = 0;
@@ -186,7 +243,15 @@ export default function App() {
       window.removeEventListener('dragleave', handleDragLeave);
       window.removeEventListener('drop', handleDrop);
     };
-  }, [supabaseReady, activeGame, isAddOpen, isMigrationOpen]);
+  }, [
+    supabaseReady,
+    activeGame,
+    isAddOpen,
+    isMigrationOpen,
+    editingGame,
+    deletingGame,
+    isAdminModalOpen,
+  ]);
 
   const filteredGames = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -209,7 +274,9 @@ export default function App() {
   };
 
   const handleConfirmDelete = async (game: CloudGameRecord) => {
-    if (!VISITOR_CAN_MANAGE) return;
+    if (!isAdmin) {
+      throw new Error('Debes iniciar sesión como administrador para eliminar juegos.');
+    }
     await deleteCloudGame(game);
     setGames((prev) => prev.filter((g) => g.id !== game.id));
     if (activeGame?.id === game.id) {
@@ -246,7 +313,31 @@ export default function App() {
             </span>
           </button>
 
-          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => setIsAdminModalOpen(true)}
+              disabled={!supabaseReady}
+              className={
+                isAdmin
+                  ? 'h-10 px-3 inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-semibold transition-colors shrink-0 cursor-pointer'
+                  : 'h-10 px-3 inline-flex items-center gap-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-45 text-slate-300 hover:text-white text-xs font-medium transition-colors shrink-0 cursor-pointer'
+              }
+              title={
+                isAdmin
+                  ? `Administrador conectado (${sessionEmail || 'activo'})`
+                  : 'Acceso de administrador para editar y eliminar'
+              }
+              aria-label={isAdmin ? 'Gestionar sesión de administrador' : 'Iniciar sesión como administrador'}
+            >
+              {isAdmin ? (
+                <ShieldCheck className="w-4 h-4" aria-hidden="true" />
+              ) : (
+                <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+              <span className="hidden sm:inline">{isAdmin ? 'Admin activo' : 'Admin'}</span>
+            </button>
+
             <button
               type="button"
               onClick={() => {
@@ -449,13 +540,13 @@ export default function App() {
                 <GameCard
                   key={game.id}
                   game={game}
-                  canManage={VISITOR_CAN_MANAGE}
+                  canManage={isAdmin}
                   onPlay={(g) => setActiveGame(g)}
                   onEdit={(g) => {
-                    if (VISITOR_CAN_MANAGE) setEditingGame(g);
+                    if (isAdmin) setEditingGame(g);
                   }}
                   onDelete={(g) => {
-                    if (VISITOR_CAN_MANAGE) setDeletingGame(g);
+                    if (isAdmin) setDeletingGame(g);
                   }}
                 />
               ))}
@@ -495,7 +586,7 @@ export default function App() {
         onGameAdded={handleGameAdded}
       />
 
-      {VISITOR_CAN_MANAGE && (
+      {isAdmin && (
         <>
           <EditGameModal
             game={editingGame}
@@ -510,6 +601,14 @@ export default function App() {
           />
         </>
       )}
+
+      <AdminLoginModal
+        isOpen={isAdminModalOpen}
+        isAdmin={isAdmin}
+        sessionEmail={sessionEmail}
+        onClose={() => setIsAdminModalOpen(false)}
+        onAuthChanged={syncAdminSession}
+      />
 
       <MigrationModal
         isOpen={isMigrationOpen}

@@ -64,7 +64,7 @@ export function DeleteConfirmModal({
                 ¿Seguro que quieres eliminar <strong className="font-semibold text-white">«{game.title}»</strong> de tu biblioteca en la nube?
               </p>
               <p className="text-xs text-slate-400 mt-1.5">
-                Se borrará su registro de Supabase y dejará de aparecer en la biblioteca. Esta acción no se puede deshacer.
+                Se borrará su registro en <code className="text-slate-300">public.juegos</code> y todos los archivos de su carpeta en el bucket <code className="text-slate-300">juegos</code>. Esta acción no se puede deshacer.
               </p>
             </div>
           </div>

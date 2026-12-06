@@ -244,23 +244,13 @@ export async function fetchBucketStorageUsage(): Promise<BucketStorageUsage> {
   });
 }
 
-export async function uploadGameToCloud(
+async function uploadParsedFilesToPrefix(
   parsed: ParsedGameImport,
-  options: {
-    title: string;
-    description: string;
-    entryPath: string;
-    coverBlob?: Blob | null;
-    coverFileName?: string;
-    onProgress?: (done: number, total: number, currentFile: string) => void;
-  }
-): Promise<CloudGameRecord> {
+  folderPrefix: string,
+  chosenEntryRaw: string,
+  onProgress?: (done: number, total: number, currentFile: string) => void
+): Promise<{ safeEntryPath: string; uploadedObjectPaths: string[] }> {
   const supabase = getSupabaseClient();
-
-  const cleanTitle = options.title.trim().slice(0, 80);
-  if (!cleanTitle) {
-    throw new Error('El nombre del juego no puede estar vacío.');
-  }
 
   if (parsed.files.length === 0 || parsed.files.length > MAX_FILES_PER_GAME) {
     throw new Error(
@@ -272,15 +262,11 @@ export async function uploadGameToCloud(
     throw new Error('El juego supera el tamaño máximo permitido de 150 MB.');
   }
 
-  const chosenEntry = sanitizeRelativePath(options.entryPath || parsed.entryPath);
+  const chosenEntry = sanitizeRelativePath(chosenEntryRaw || parsed.entryPath);
   if (!chosenEntry) {
     throw new Error('La ruta del archivo HTML principal no es válida.');
   }
 
-  const gameId = crypto.randomUUID();
-  const folderPrefix = `${slugifyTitle(cleanTitle)}-${gameId}`;
-
-  // Build collision-free S3-safe paths for every file while keeping the relation to chosenEntry
   const usedSafePaths = new Set<string>();
   const resolvedSafePathByOriginal = new Map<string, string>();
   const uploadItems = parsed.files.map((file) => {
@@ -329,6 +315,7 @@ export async function uploadGameToCloud(
   }
 
   const totalFiles = uploadItems.length;
+  const uploadedObjectPaths: string[] = [];
   let uploadedCount = 0;
   let cursor = 0;
   const CONCURRENCY = 5;
@@ -356,13 +343,207 @@ export async function uploadGameToCloud(
         );
       }
 
+      uploadedObjectPaths.push(objectPath);
       uploadedCount++;
-      options.onProgress?.(uploadedCount, totalFiles, item.cleanOriginal);
+      onProgress?.(uploadedCount, totalFiles, item.cleanOriginal);
     }
   }
 
   await Promise.all(
     Array.from({ length: Math.min(CONCURRENCY, totalFiles) }, () => worker())
+  );
+
+  return { safeEntryPath, uploadedObjectPaths };
+}
+
+function extractGameFolderPrefix(storagePath: string | null): string | null {
+  if (!storagePath) return null;
+  const clean = sanitizeRelativePath(storagePath);
+  if (!clean || !clean.includes('/')) return null;
+  const firstSegment = clean.split('/')[0]?.trim() || '';
+  if (!firstSegment || firstSegment === '__portada') return null;
+  return firstSegment;
+}
+
+async function isFolderExclusiveToGame(
+  folderPrefix: string,
+  gameId: string
+): Promise<boolean> {
+  if (folderPrefix.includes(gameId)) {
+    return true;
+  }
+
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from(SUPABASE_TABLE)
+    .select('id, archivo')
+    .neq('id', gameId);
+
+  if (error || !Array.isArray(data)) {
+    return false;
+  }
+
+  const prefixSlash = `${folderPrefix}/`;
+  return !data.some((row) => {
+    const rel = extractBucketRelativePath(String((row as { archivo?: string }).archivo || ''));
+    return Boolean(rel && rel.startsWith(prefixSlash));
+  });
+}
+
+async function listStorageKeysUnderPrefix(folderPrefix: string): Promise<string[]> {
+  const cleanPrefix = folderPrefix.replace(/^\/+|\/+$/g, '');
+  if (!cleanPrefix) return [];
+
+  const prefixSlash = `${cleanPrefix}/`;
+  const supabase = getSupabaseClient();
+
+  try {
+    const keys: string[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 100; page++) {
+      const { data, error } = await supabase.storage
+        .from(SUPABASE_BUCKET)
+        .listV2({
+          prefix: prefixSlash,
+          limit: 1000,
+          with_delimiter: false,
+          ...(cursor ? { cursor } : {}),
+        });
+
+      if (error) {
+        throw error;
+      }
+
+      for (const obj of data?.objects ?? []) {
+        const key = obj.key || obj.name;
+        if (obj.id && key && key.startsWith(prefixSlash)) {
+          keys.push(key);
+        }
+      }
+
+      if (!data?.hasNext || !data.nextCursor) {
+        return keys;
+      }
+      cursor = data.nextCursor;
+    }
+    return keys;
+  } catch {
+    // Fallback to recursive V1 list
+    const keys: string[] = [];
+    const queue: string[] = [cleanPrefix];
+    const visited = new Set<string>();
+    let requests = 0;
+
+    while (queue.length > 0 && requests < 500) {
+      const current = queue.shift()!;
+      if (visited.has(current)) continue;
+      visited.add(current);
+
+      let offset = 0;
+      const limit = 1000;
+      while (requests < 500) {
+        requests++;
+        const { data, error } = await supabase.storage
+          .from(SUPABASE_BUCKET)
+          .list(current, {
+            limit,
+            offset,
+            sortBy: { column: 'name', order: 'asc' },
+          });
+
+        if (error) {
+          throw new Error(
+            `No se pudieron listar los archivos del bucket «${SUPABASE_BUCKET}»: ${error.message}`
+          );
+        }
+
+        const items = data ?? [];
+        for (const item of items) {
+          if (!item.name) continue;
+          const fullKey = `${current}/${item.name}`;
+          if (item.id === null) {
+            if (!visited.has(fullKey)) queue.push(fullKey);
+          } else if (fullKey.startsWith(prefixSlash)) {
+            keys.push(fullKey);
+          }
+        }
+
+        if (items.length < limit) break;
+        offset += limit;
+      }
+    }
+
+    return keys;
+  }
+}
+
+async function removeStorageKeysInBatches(paths: string[]): Promise<void> {
+  const uniquePaths = Array.from(
+    new Set(
+      paths
+        .map((p) => sanitizeRelativePath(p))
+        .filter((p): p is string => Boolean(p))
+    )
+  );
+  if (uniquePaths.length === 0) return;
+
+  const supabase = getSupabaseClient();
+  const BATCH_SIZE = 100;
+
+  for (let i = 0; i < uniquePaths.length; i += BATCH_SIZE) {
+    const batch = uniquePaths.slice(i, i + BATCH_SIZE);
+    const { error } = await supabase.storage.from(SUPABASE_BUCKET).remove(batch);
+    if (error) {
+      throw new Error(
+        `No se pudieron eliminar los archivos del bucket «${SUPABASE_BUCKET}»: ${error.message}`
+      );
+    }
+  }
+}
+
+function formatSupabaseWriteError(
+  actionLabel: string,
+  err: { message?: string; code?: string } | null
+): string {
+  const msg = err?.message || '';
+  const lower = msg.toLowerCase();
+  if (
+    err?.code === '42501' ||
+    lower.includes('row-level security') ||
+    lower.includes('permission denied') ||
+    lower.includes('not authorized')
+  ) {
+    return `No tienes permisos de administrador para ${actionLabel} este juego.`;
+  }
+  return msg || `No se pudo ${actionLabel} el juego.`;
+}
+
+export async function uploadGameToCloud(
+  parsed: ParsedGameImport,
+  options: {
+    title: string;
+    description: string;
+    entryPath: string;
+    coverBlob?: Blob | null;
+    coverFileName?: string;
+    onProgress?: (done: number, total: number, currentFile: string) => void;
+  }
+): Promise<CloudGameRecord> {
+  const supabase = getSupabaseClient();
+
+  const cleanTitle = options.title.trim().slice(0, 80);
+  if (!cleanTitle) {
+    throw new Error('El nombre del juego no puede estar vacío.');
+  }
+
+  const gameId = crypto.randomUUID();
+  const folderPrefix = `${slugifyTitle(cleanTitle)}-${gameId}`;
+
+  const { safeEntryPath } = await uploadParsedFilesToPrefix(
+    parsed,
+    folderPrefix,
+    options.entryPath,
+    options.onProgress
   );
 
   let coverPublicUrl: string | null = null;
@@ -418,23 +599,67 @@ export async function uploadGameToCloud(
   return mapRowToRecord(insertedRow as SupabaseJuegoRow);
 }
 
-export async function updateCloudGameMetadata(
+export async function updateCloudGame(
   game: CloudGameRecord,
   patch: {
     title: string;
     description: string;
     newCoverFile?: File | null;
     removeCover?: boolean;
+    replacementImport?: ParsedGameImport | null;
+    replacementEntryPath?: string;
+    onProgress?: (done: number, total: number, currentFile: string) => void;
   }
 ): Promise<CloudGameRecord> {
   const supabase = getSupabaseClient();
+  const { data: sessionData } = await supabase.auth.getSession();
+  if (!sessionData.session) {
+    throw new Error('Debes iniciar sesión como administrador para editar juegos.');
+  }
+
+  const cleanTitle = patch.title.trim().slice(0, 80);
+  if (!cleanTitle) {
+    throw new Error('El nombre del juego no puede estar vacío.');
+  }
+
+  const oldFolderPrefix = extractGameFolderPrefix(game.storagePath);
+  const oldCoverPath = extractBucketRelativePath(game.coverUrl || '');
+
+  const newlyUploadedPaths: string[] = [];
+  let nextArchivoUrl = game.archivo;
+  let newFolderPrefix: string | null = null;
+
+  if (patch.replacementImport) {
+    newFolderPrefix = `${slugifyTitle(cleanTitle)}-${game.id}-v${Date.now().toString(36)}`;
+    const { safeEntryPath, uploadedObjectPaths } = await uploadParsedFilesToPrefix(
+      patch.replacementImport,
+      newFolderPrefix,
+      patch.replacementEntryPath || patch.replacementImport.entryPath,
+      patch.onProgress
+    );
+    newlyUploadedPaths.push(...uploadedObjectPaths);
+    nextArchivoUrl = supabase.storage
+      .from(SUPABASE_BUCKET)
+      .getPublicUrl(`${newFolderPrefix}/${safeEntryPath}`).data.publicUrl;
+  }
+
   let nextCoverUrl = game.coverUrl;
+  let nextCoverPath = oldCoverPath;
 
   if (patch.removeCover) {
     nextCoverUrl = null;
+    nextCoverPath = null;
   } else if (patch.newCoverFile) {
+    if (!patch.newCoverFile.type.startsWith('image/')) {
+      throw new Error('La portada debe ser una imagen válida.');
+    }
+    if (patch.newCoverFile.size > 5 * 1024 * 1024) {
+      throw new Error('La imagen de portada supera los 5 MB.');
+    }
+
     const ext = guessImageExt(patch.newCoverFile.type, patch.newCoverFile.name);
-    const coverPath = `${game.id}/__portada/cover-${Date.now()}.${ext}`;
+    const coverPrefix = newFolderPrefix || oldFolderPrefix || game.id;
+    const coverPath = `${coverPrefix}/__portada/cover-${Date.now()}.${ext}`;
     const { error: coverErr } = await supabase.storage
       .from(SUPABASE_BUCKET)
       .upload(coverPath, patch.newCoverFile, {
@@ -442,16 +667,22 @@ export async function updateCloudGameMetadata(
         upsert: false,
       });
     if (coverErr) {
+      if (newlyUploadedPaths.length > 0) {
+        await removeStorageKeysInBatches(newlyUploadedPaths).catch(() => {});
+      }
       throw new Error(`No se pudo subir la nueva portada: ${coverErr.message}`);
     }
+    newlyUploadedPaths.push(coverPath);
+    nextCoverPath = coverPath;
     nextCoverUrl = supabase.storage.from(SUPABASE_BUCKET).getPublicUrl(coverPath).data.publicUrl;
   }
 
   const { data, error } = await supabase
     .from(SUPABASE_TABLE)
     .update({
-      nombre: patch.title.trim().slice(0, 80),
+      nombre: cleanTitle,
       descripcion: patch.description.trim().slice(0, 220),
+      archivo: nextArchivoUrl,
       imagen: nextCoverUrl,
     })
     .eq('id', game.id)
@@ -459,18 +690,91 @@ export async function updateCloudGameMetadata(
     .single();
 
   if (error || !data) {
-    throw new Error(error?.message || 'No se pudieron guardar los cambios.');
+    if (newlyUploadedPaths.length > 0) {
+      await removeStorageKeysInBatches(newlyUploadedPaths).catch(() => {});
+    }
+    throw new Error(formatSupabaseWriteError('editar', error));
+  }
+
+  // Clean up replaced files only after the database update succeeded
+  const obsoleteKeys: string[] = [];
+
+  if (newFolderPrefix) {
+    if (oldFolderPrefix && (await isFolderExclusiveToGame(oldFolderPrefix, game.id))) {
+      const oldKeys = await listStorageKeysUnderPrefix(oldFolderPrefix).catch(() => []);
+      for (const k of oldKeys) {
+        if (!nextCoverPath || k !== nextCoverPath) {
+          obsoleteKeys.push(k);
+        }
+      }
+    } else if (game.storagePath && (!nextCoverPath || game.storagePath !== nextCoverPath)) {
+      obsoleteKeys.push(game.storagePath);
+    }
+  }
+
+  if (oldCoverPath && oldCoverPath !== nextCoverPath) {
+    obsoleteKeys.push(oldCoverPath);
+  }
+
+  if (obsoleteKeys.length > 0) {
+    await removeStorageKeysInBatches(obsoleteKeys).catch(() => {
+      // Non-fatal cleanup warning; DB already reflects updated files
+    });
   }
 
   return mapRowToRecord(data as SupabaseJuegoRow);
 }
 
+export const updateCloudGameMetadata = updateCloudGame;
+
 export async function deleteCloudGame(game: CloudGameRecord): Promise<void> {
   const supabase = getSupabaseClient();
-  const { error } = await supabase.from(SUPABASE_TABLE).delete().eq('id', game.id);
-  if (error) {
-    throw new Error(`No se pudo eliminar el juego: ${error.message}`);
+  const { data: sessionData } = await supabase.auth.getSession();
+  if (!sessionData.session) {
+    throw new Error('Debes iniciar sesión como administrador para eliminar juegos.');
   }
+
+  const { data: deletedRows, error } = await supabase
+    .from(SUPABASE_TABLE)
+    .delete()
+    .eq('id', game.id)
+    .select('id');
+
+  if (error) {
+    throw new Error(formatSupabaseWriteError('eliminar', error));
+  }
+
+  if (!deletedRows || deletedRows.length === 0) {
+    throw new Error(
+      'No se pudo eliminar el juego. Comprueba tus permisos de administrador en Supabase.'
+    );
+  }
+
+  const keysToDelete: string[] = [];
+  const folderPrefix = extractGameFolderPrefix(game.storagePath);
+
+  if (folderPrefix && (await isFolderExclusiveToGame(folderPrefix, game.id))) {
+    const folderKeys = await listStorageKeysUnderPrefix(folderPrefix);
+    keysToDelete.push(...folderKeys);
+    if (game.storagePath) {
+      keysToDelete.push(game.storagePath);
+    }
+  } else if (game.storagePath) {
+    keysToDelete.push(game.storagePath);
+  }
+
+  const coverPath = extractBucketRelativePath(game.coverUrl || '');
+  if (coverPath) {
+    keysToDelete.push(coverPath);
+  }
+
+  const legacyCoverPrefix = `${game.id}/__portada`;
+  if (!folderPrefix || folderPrefix !== game.id) {
+    const legacyCoverKeys = await listStorageKeysUnderPrefix(legacyCoverPrefix).catch(() => []);
+    keysToDelete.push(...legacyCoverKeys);
+  }
+
+  await removeStorageKeysInBatches(keysToDelete);
 }
 
 function escapeHtmlAttr(value: string): string {
