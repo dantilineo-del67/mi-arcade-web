@@ -10,8 +10,10 @@ import {
 } from 'lucide-react';
 import {
   deleteCloudGame,
+  fetchBucketStorageUsage,
   fetchCloudGames,
   subscribeToGamesChanges,
+  type BucketStorageUsage,
   type CloudGameRecord,
 } from './lib/cloudLibrary';
 import { isSupabaseConfigured } from './lib/supabase';
@@ -23,8 +25,10 @@ import { EditGameModal } from './components/EditGameModal';
 import { DeleteConfirmModal } from './components/DeleteConfirmModal';
 import { GamePlayer } from './components/GamePlayer';
 import { MigrationModal } from './components/MigrationModal';
+import { StorageUsageCard } from './components/StorageUsageCard';
 
 const VISITOR_CAN_MANAGE = false;
+const STORAGE_POLL_INTERVAL_MS = 60_000;
 
 export default function App() {
   const supabaseReady = isSupabaseConfigured();
@@ -44,6 +48,31 @@ export default function App() {
   const [editingGame, setEditingGame] = useState<CloudGameRecord | null>(null);
   const [deletingGame, setDeletingGame] = useState<CloudGameRecord | null>(null);
   const [isWindowDragging, setIsWindowDragging] = useState(false);
+
+  const [storageUsage, setStorageUsage] = useState<BucketStorageUsage | null>(null);
+  const [isStorageLoading, setIsStorageLoading] = useState(supabaseReady);
+  const [storageError, setStorageError] = useState<string | null>(null);
+
+  const loadStorageUsage = useCallback(
+    async (options?: { silent?: boolean }) => {
+      if (!supabaseReady) return;
+      if (!options?.silent) {
+        setIsStorageLoading(true);
+      }
+      try {
+        const usage = await fetchBucketStorageUsage();
+        setStorageUsage(usage);
+        setStorageError(null);
+      } catch {
+        setStorageError('No se pudo consultar el almacenamiento');
+      } finally {
+        if (!options?.silent) {
+          setIsStorageLoading(false);
+        }
+      }
+    },
+    [supabaseReady]
+  );
 
   const loadLibrary = useCallback(
     async (options?: { silent?: boolean }) => {
@@ -73,9 +102,24 @@ export default function App() {
   useEffect(() => {
     if (!supabaseReady) return;
     void loadLibrary();
+    void loadStorageUsage();
     const unsubscribe = subscribeToGamesChanges(() => {
       void loadLibrary({ silent: true });
+      void loadStorageUsage({ silent: true });
     });
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadStorageUsage({ silent: true });
+      }
+    }, STORAGE_POLL_INTERVAL_MS);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void loadStorageUsage({ silent: true });
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     getLocalIndexedDbGames()
       .then((found) => {
@@ -85,8 +129,12 @@ export default function App() {
         // Ignore if IndexedDB is empty or unavailable
       });
 
-    return unsubscribe;
-  }, [supabaseReady, loadLibrary]);
+    return () => {
+      unsubscribe();
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [supabaseReady, loadLibrary, loadStorageUsage]);
 
   useEffect(() => {
     if (!supabaseReady) return;
@@ -149,6 +197,7 @@ export default function App() {
   const handleGameAdded = (newGame: CloudGameRecord) => {
     setGames((prev) => [newGame, ...prev.filter((g) => g.id !== newGame.id)]);
     setDroppedImportPromise(null);
+    void loadStorageUsage({ silent: true });
   };
 
   const handleGameUpdated = (updated: CloudGameRecord) => {
@@ -156,6 +205,7 @@ export default function App() {
     if (activeGame?.id === updated.id) {
       setActiveGame(updated);
     }
+    void loadStorageUsage({ silent: true });
   };
 
   const handleConfirmDelete = async (game: CloudGameRecord) => {
@@ -165,6 +215,7 @@ export default function App() {
     if (activeGame?.id === game.id) {
       setActiveGame(null);
     }
+    void loadStorageUsage({ silent: true });
   };
 
   const countText =
@@ -198,7 +249,10 @@ export default function App() {
           <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
             <button
               type="button"
-              onClick={() => void loadLibrary()}
+              onClick={() => {
+                void loadLibrary();
+                void loadStorageUsage();
+              }}
               disabled={isLoading || !supabaseReady}
               className="h-10 w-10 inline-flex items-center justify-center rounded-lg bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-45 text-slate-300 hover:text-white transition-colors shrink-0 cursor-pointer"
               title="Sincronizar biblioteca"
@@ -293,6 +347,14 @@ export default function App() {
               </div>
             </div>
           </div>
+
+          <StorageUsageCard
+            usage={storageUsage}
+            isLoading={isStorageLoading}
+            error={storageError}
+            supabaseReady={supabaseReady}
+            onRefresh={() => void loadStorageUsage()}
+          />
         </section>
 
         <section className="pt-8">

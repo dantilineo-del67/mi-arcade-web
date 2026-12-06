@@ -3,6 +3,10 @@ import {
   isS3SafeStoragePath,
   toSafeStoragePath,
 } from '../src/lib/storagePath';
+import {
+  querySupabaseBucketUsage,
+  resolveStorageQuotaBytes,
+} from '../src/lib/storageUsage';
 
 interface StoredGameMetadata {
   id: string;
@@ -378,6 +382,55 @@ export default {
         200,
         cors
       );
+    }
+
+    // 0a-bis. Supabase bucket "juegos" storage usage summary (never exposes keys or file names)
+    if (request.method === 'GET' && pathname === '/api/storage-usage') {
+      const supabaseUrl = (env.SUPABASE_URL || env.VITE_SUPABASE_URL || '').trim();
+      const publishableKey = (
+        env.SUPABASE_PUBLISHABLE_KEY ||
+        env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+        ''
+      ).trim();
+
+      if (!supabaseUrl || !publishableKey) {
+        return jsonResponse(
+          { error: 'No se pudo consultar el almacenamiento' },
+          503,
+          { ...cors, 'Cache-Control': 'no-store' }
+        );
+      }
+
+      const quotaBytes = resolveStorageQuotaBytes(
+        env.SUPABASE_STORAGE_QUOTA_BYTES || env.VITE_SUPABASE_STORAGE_QUOTA_BYTES
+      );
+
+      try {
+        const usage = await querySupabaseBucketUsage({
+          supabaseUrl,
+          publishableKey,
+          bucket: 'juegos',
+          quotaBytes,
+        });
+        return jsonResponse(
+          {
+            bucket: usage.bucket,
+            usedBytes: usage.usedBytes,
+            availableBytes: usage.availableBytes,
+            capacityBytes: usage.capacityBytes,
+            percentage: usage.percentage,
+            fileCount: usage.fileCount,
+          },
+          200,
+          { ...cors, 'Cache-Control': 'no-store' }
+        );
+      } catch {
+        return jsonResponse(
+          { error: 'No se pudo consultar el almacenamiento' },
+          502,
+          { ...cors, 'Cache-Control': 'no-store' }
+        );
+      }
     }
 
     // 0b. Isolated game playback proxy for Supabase public bucket "juegos" (/play/sb/*)

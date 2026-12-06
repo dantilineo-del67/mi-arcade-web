@@ -11,6 +11,7 @@ binding = "ASSETS"
 not_found_handling = "single-page-application"
 run_worker_first = [
   "/api/play-proxy-status",
+  "/api/storage-usage",
   "/play/sb/*",
 ]
 

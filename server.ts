@@ -14,6 +14,10 @@ import {
   isS3SafeStoragePath,
   toSafeStoragePath,
 } from './src/lib/storagePath.ts';
+import {
+  querySupabaseBucketUsage,
+  resolveStorageQuotaBytes,
+} from './src/lib/storageUsage.ts';
 
 interface StoredGameMetadata {
   id: string;
@@ -400,6 +404,45 @@ async function startServer() {
   app.get('/api/play-proxy-status', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({ available: Boolean(getSupabasePublicJuegosBase()) });
+  });
+
+  app.get('/api/storage-usage', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const supabaseUrl = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
+    const publishableKey = (
+      process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+      process.env.SUPABASE_PUBLISHABLE_KEY ||
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      ''
+    ).trim();
+
+    if (!supabaseUrl || !publishableKey) {
+      res.status(503).json({ error: 'No se pudo consultar el almacenamiento' });
+      return;
+    }
+
+    const quotaBytes = resolveStorageQuotaBytes(
+      process.env.SUPABASE_STORAGE_QUOTA_BYTES || process.env.VITE_SUPABASE_STORAGE_QUOTA_BYTES
+    );
+
+    try {
+      const usage = await querySupabaseBucketUsage({
+        supabaseUrl,
+        publishableKey,
+        bucket: 'juegos',
+        quotaBytes,
+      });
+      res.json({
+        bucket: usage.bucket,
+        usedBytes: usage.usedBytes,
+        availableBytes: usage.availableBytes,
+        capacityBytes: usage.capacityBytes,
+        percentage: usage.percentage,
+        fileCount: usage.fileCount,
+      });
+    } catch {
+      res.status(502).json({ error: 'No se pudo consultar el almacenamiento' });
+    }
   });
 
   app.get('/play/sb/*', async (req, res) => {

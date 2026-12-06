@@ -67,6 +67,10 @@ export interface WorkerEnv {
   ARCADE_BUCKET?: R2Bucket;
   SUPABASE_URL?: string;
   VITE_SUPABASE_URL?: string;
+  SUPABASE_PUBLISHABLE_KEY?: string;
+  VITE_SUPABASE_PUBLISHABLE_KEY?: string;
+  SUPABASE_STORAGE_QUOTA_BYTES?: string;
+  VITE_SUPABASE_STORAGE_QUOTA_BYTES?: string;
   ADMIN_PASSWORD?: string;
   SESSION_SECRET?: string;
   OWNER_EMAIL?: string;

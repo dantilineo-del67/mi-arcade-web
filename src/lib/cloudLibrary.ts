@@ -8,9 +8,18 @@ import {
   getSupabaseClient,
   isSupabaseConfigured,
   SUPABASE_BUCKET,
+  SUPABASE_PUBLISHABLE_KEY,
   SUPABASE_TABLE,
   SUPABASE_URL,
 } from './supabase';
+import {
+  buildBucketStorageUsage,
+  querySupabaseBucketUsage,
+  resolveStorageQuotaBytes,
+  type BucketStorageUsage,
+} from './storageUsage';
+
+export type { BucketStorageUsage } from './storageUsage';
 
 export interface SupabaseJuegoRow {
   id: string;
@@ -173,6 +182,66 @@ export function subscribeToGamesChanges(onChange: () => void): () => void {
   return () => {
     void supabase.removeChannel(channel);
   };
+}
+
+export async function fetchBucketStorageUsage(): Promise<BucketStorageUsage> {
+  if (!isSupabaseConfigured()) {
+    throw new Error('No se pudo consultar el almacenamiento');
+  }
+
+  const rawClientQuota = import.meta.env.VITE_SUPABASE_STORAGE_QUOTA_BYTES;
+  const hasExplicitClientQuota =
+    typeof rawClientQuota === 'string' && /^\d+$/.test(rawClientQuota.trim());
+  const clientQuotaBytes = resolveStorageQuotaBytes(rawClientQuota);
+
+  try {
+    const res = await fetch('/api/storage-usage', { cache: 'no-store' });
+    const ct = res.headers.get('content-type') || '';
+
+    if (res.ok && ct.includes('application/json')) {
+      const data = (await res.json()) as Partial<BucketStorageUsage>;
+      if (
+        typeof data.usedBytes === 'number' &&
+        Number.isFinite(data.usedBytes) &&
+        typeof data.capacityBytes === 'number' &&
+        Number.isFinite(data.capacityBytes)
+      ) {
+        const capacityBytes = hasExplicitClientQuota ? clientQuotaBytes : data.capacityBytes;
+        return buildBucketStorageUsage({
+          bucket: typeof data.bucket === 'string' && data.bucket ? data.bucket : SUPABASE_BUCKET,
+          usedBytes: data.usedBytes,
+          capacityBytes,
+          fileCount: typeof data.fileCount === 'number' ? data.fileCount : 0,
+        });
+      }
+      throw new Error('No se pudo consultar el almacenamiento');
+    }
+
+    if (res.status === 502) {
+      throw new Error('No se pudo consultar el almacenamiento');
+    }
+
+    // 404 or 503 (e.g. static hosting or Worker without runtime publishable key):
+    // query Supabase directly with public keys.
+    if (res.status !== 404 && res.status !== 503) {
+      throw new Error('No se pudo consultar el almacenamiento');
+    }
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      err.message === 'No se pudo consultar el almacenamiento'
+    ) {
+      throw err;
+    }
+    // Network / static fallback continues below
+  }
+
+  return querySupabaseBucketUsage({
+    supabaseUrl: SUPABASE_URL,
+    publishableKey: SUPABASE_PUBLISHABLE_KEY,
+    bucket: SUPABASE_BUCKET,
+    quotaBytes: clientQuotaBytes,
+  });
 }
 
 export async function uploadGameToCloud(
