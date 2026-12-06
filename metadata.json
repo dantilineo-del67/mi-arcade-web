@@ -1,0 +1,6 @@
+{
+  "name": "Mi Arcade",
+  "description": "Biblioteca personal para importar, organizar y jugar videojuegos HTML y paquetes ZIP directamente en tu navegador.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

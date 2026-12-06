@@ -1,0 +1,27 @@
+name = "mi-arcade"
+main = "worker/index.ts"
+compatibility_date = "2026-01-01"
+
+# Frontend compilado de Vite/React servido desde Cloudflare Workers Static Assets
+# (Plan gratuito sin tarjeta bancaria: archivos estáticos ilimitados + 100.000 req/día al Worker)
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = [
+  "/api/play-proxy-status",
+  "/play/sb/*",
+]
+
+# Variables públicas del Worker (NO pongas aquí claves secretas ni service_role).
+# Añade tu Project URL de Supabase aquí antes de desplegar, o en el panel de Cloudflare:
+# Workers & Pages -> mi-arcade -> Settings -> Variables and Secrets -> SUPABASE_URL
+[vars]
+SUPABASE_URL = ""
+ALLOWED_ORIGINS = ""
+
+# === Configuración antigua de Cloudflare R2 desactivada ===
+# Se mantiene comentada por referencia y para NO requerir activar R2 ni datos bancarios.
+# [[r2_buckets]]
+# binding = "ARCADE_BUCKET"
+# bucket_name = "mi-arcade-juegos"
